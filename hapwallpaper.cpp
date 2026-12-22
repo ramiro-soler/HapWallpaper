@@ -54,6 +54,7 @@ DEFINE_GUID(FV_GUID_CONSOLE_DISPLAY_STATE, 0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x2
 #define WM_TRAY (WM_APP + 1)
 #define IDT_CHECK 1
 #define IDT_QUICK 2
+#define IDT_DISPLAY 3
 #define IDM_TOGGLE 100
 #define IDM_EXIT 101
 #define IDM_TASKBAR 102
@@ -565,10 +566,40 @@ static void DestroyScreen(Screen* s) {
     delete s;
 }
 
+// Todas las ventanas de video creadas, para destruir las que hayan quedado sin monitor.
+static std::vector<HWND> g_videoWnds;
+
 static void DestroyScreens() {
-    for (Screen* s : g_screens) DestroyScreen(s);
-    g_screens.clear();
+    // La lista se vacia antes: destruir ventanas puede atender mensajes enviados por otros
+    // procesos y ese codigo no debe ver monitores a medio destruir.
+    std::vector<Screen*> list;
+    list.swap(g_screens);
+    for (Screen* s : list) DestroyScreen(s);
 }
+
+static void SweepOrphans() {
+    for (size_t i = 0; i < g_videoWnds.size();) {
+        HWND w = g_videoWnds[i];
+        bool live = false;
+        for (Screen* s : g_screens) if (s->wnd == w) live = true;
+        if (live) { i++; continue; }
+        if (IsWindow(w)) {
+            Log(L"Ventana de video huerfana %p, se destruye", w);
+            SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+            DestroyWindow(w);
+        }
+        g_videoWnds.erase(g_videoWnds.begin() + i);
+    }
+}
+
+// La ventana cubre exactamente su monitor (si no, cambio la resolucion o el monitor).
+static bool CoversMonitor(Screen* s) {
+    MONITORINFO mi = { sizeof(mi) };
+    RECT r;
+    return GetMonitorInfoW(s->mon, &mi) && GetWindowRect(s->wnd, &r) && EqualRect(&r, &mi.rcMonitor);
+}
+
+static BOOL CALLBACK CountMonProc(HMONITOR, HDC, LPRECT, LPARAM lp) { (*(UINT*)lp)++; return TRUE; }
 
 // ---------------------------------------------------------- Escritorio (WorkerW)
 static BOOL CALLBACK FindWorkerProc(HWND top, LPARAM lp) {
@@ -617,6 +648,7 @@ static void AttachScreen(HWND worker, HMONITOR mon) {
     if (!s->wnd) { Log(L"No se pudo crear la ventana de video"); delete s; return; }
     SetWindowLongPtrW(s->wnd, GWLP_USERDATA, (LONG_PTR)s);
     g_screens.push_back(s);
+    g_videoWnds.push_back(s->wnd);
     RECT rc; GetClientRect(s->wnd, &rc);
 
     bool ok = false;
@@ -642,10 +674,24 @@ static BOOL CALLBACK EnumMonProc(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
 }
 
 static DWORD g_lastAttach;
+static bool g_attaching, g_attachAgain;
 
+static void AttachOnce();
+
+// Mientras se arma (FindWorkerW y crear ventanas hijas de Explorer esperan a otro proceso)
+// pueden llegar mensajes enviados como WM_DISPLAYCHANGE que piden otro Attach. No se anida:
+// se repite al terminar, asi nunca quedan dos juegos de ventanas.
 static void Attach() {
+    if (g_attaching) { g_attachAgain = true; return; }
+    g_attaching = true;
+    do { g_attachAgain = false; AttachOnce(); } while (g_attachAgain);
+    g_attaching = false;
+}
+
+static void AttachOnce() {
     g_lastAttach = GetTickCount();
     DestroyScreens();
+    SweepOrphans();
     ReleaseLostDevice();
     HWND worker = FindWorkerW();
     if (!worker) { Log(L"No se encontro WorkerW"); return; }
@@ -742,7 +788,14 @@ static void Check() {
         else if (worker && GetParent(s->wnd) != worker) why = L"capa del fondo reemplazada";
         else if (s->failed) { why = L"Present falla"; throttle = true; }
         else if (!IsWindowVisible(s->wnd)) { why = L"capa del fondo oculta"; throttle = true; }
+        else if (!CoversMonitor(s)) { why = L"resolucion o monitor cambiado"; throttle = true; }
     }
+    if (!why) {
+        UINT mons = 0;
+        EnumDisplayMonitors(nullptr, nullptr, CountMonProc, (LPARAM)&mons);
+        if (mons != g_screens.size()) { why = L"cantidad de monitores cambiada"; throttle = true; }
+    }
+    if (!why) SweepOrphans();
     if (why && (!throttle || GetTickCount() - g_lastAttach >= 2000)) { Log(L"Reenganchando: %ls", why); Attach(); }
     g_fullscreenApp = !g_noAutoPause && FullscreenAppRunning();
     for (Screen* s : g_screens) {
@@ -1213,6 +1266,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
         if (wp == IDT_QUICK) { KillTimer(h, IDT_QUICK); Check(); return 0; }
+        if (wp == IDT_DISPLAY) { KillTimer(h, IDT_DISPLAY); Log(L"Cambio de pantalla"); Attach(); ApplyState(); return 0; }
         Check(); InjectTaskbar(); ApplyTaskbar(); return 0;
     case WM_TRAY:
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) ShowMenu();
@@ -1243,7 +1297,9 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return TRUE;
-    case WM_DISPLAYCHANGE: Attach(); ApplyState(); return 0; // monitores o resolucion cambiaron
+    // Monitores o resolucion cambiaron: al despertar el monitor llegan varios seguidos (a veces
+    // con una resolucion transitoria), asi que se espera medio segundo a que se asiente.
+    case WM_DISPLAYCHANGE: SetTimer(h, IDT_DISPLAY, 500, nullptr); return 0;
     case WM_ENDSESSION:
         if (wp) DestroyScreens();
         return 0;
